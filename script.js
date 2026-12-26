@@ -1,9 +1,37 @@
+import { initializeApp } from 'https://www.gstatic.com/firebasejs/11.6.0/firebase-app.js';
+import {
+    getAuth,
+    onAuthStateChanged,
+    signInWithEmailAndPassword,
+    signOut
+} from 'https://www.gstatic.com/firebasejs/11.6.0/firebase-auth.js';
+import {
+    getFirestore,
+    collection,
+    query,
+    orderBy,
+    getDocs,
+    addDoc,
+    updateDoc,
+    deleteDoc,
+    doc
+} from 'https://www.gstatic.com/firebasejs/11.6.0/firebase-firestore.js';
+
 // ============================================
-// SUPABASE
+// FIREBASE
 // ============================================
-const SUPABASE_URL  = 'https://vmumqikxidqxbrpkcdjv.supabase.co';
-const SUPABASE_ANON = 'sb_publishable_0sIuvIXiJ6ja-Yt9Fz3-wg_xq7nH9FR';
-const db = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON);
+const firebaseConfig = {
+    apiKey:            'AIzaSyBj8D9-Zr6J1l3lKtj3ZBmdyPG8icrDp5Q',
+    authDomain:        'cottagegrovespeedway.firebaseapp.com',
+    projectId:         'cottagegrovespeedway',
+    storageBucket:     'cottagegrovespeedway.firebasestorage.app',
+    messagingSenderId: '550907136511',
+    appId:             '1:550907136511:web:414721c474f00f0866ffca'
+};
+
+const app  = initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const db   = getFirestore(app);
 
 // ============================================
 // STATE
@@ -12,6 +40,7 @@ let currentUser     = null;
 let events          = [];
 let currentFilter   = 'all';
 let confirmAction   = null;
+let authInitialized = false;
 
 // ============================================
 // HELPERS
@@ -152,7 +181,7 @@ function showLogin() {
 function showApp() {
     qs('#login-screen').classList.remove('active');
     qs('#app-screen').classList.add('active');
-    var emailParts = currentUser.email.split('@');
+    var emailParts = (currentUser && currentUser.email ? currentUser.email : 'admin').split('@');
     qs('#user-display-name').textContent = emailParts[0];
     loadEvents();
 }
@@ -183,28 +212,11 @@ function showSection(name) {
     if (name === 'dashboard') renderDashboard();
 }
 
+window.showSection = showSection;
+
 function closeMobileSidebar() {
     qs('#sidebar').classList.remove('open');
     qs('#sidebar-overlay').classList.remove('active');
-}
-
-// ============================================
-// AUTH: SESSION CHECK
-// ============================================
-async function checkSession() {
-    try {
-        var result  = await db.auth.getSession();
-        var session = result.data.session;
-        if (session && session.user) {
-            currentUser = session.user;
-            showApp();
-        } else {
-            showLogin();
-        }
-    } catch (err) {
-        console.error('Session check error:', err);
-        showLogin();
-    }
 }
 
 // ============================================
@@ -230,23 +242,22 @@ async function handleLogin(e) {
     qs('#login-error').textContent = '';
 
     try {
-        var result = await db.auth.signInWithPassword({ email: email, password: pass });
-        if (result.error) throw result.error;
-
-        currentUser = result.data.user;
+        var cred = await signInWithEmailAndPassword(auth, email, pass);
+        currentUser = cred.user;
         qs('#login-form').reset();
         qs('#login-error').textContent = '';
         showApp();
         toast('Welcome back!', 'success');
-
     } catch (err) {
         console.error('Login failed:', err);
         var msg = 'Login failed. Please try again.';
-        if (err && err.message) {
-            if      (err.message.indexOf('Invalid login')       !== -1) msg = 'Incorrect email or password.';
-            else if (err.message.indexOf('Too many')            !== -1) msg = 'Too many attempts. Please wait.';
-            else if (err.message.indexOf('Email not confirmed') !== -1) msg = 'Email not confirmed.';
-            else msg = err.message;
+        if (err && err.code) {
+            if      (err.code === 'auth/invalid-credential' || err.code === 'auth/wrong-password' || err.code === 'auth/user-not-found') msg = 'Incorrect email or password.';
+            else if (err.code === 'auth/too-many-requests') msg = 'Too many attempts. Please wait.';
+            else if (err.code === 'auth/invalid-email') msg = 'Invalid email address.';
+            else if (err.message) msg = err.message;
+        } else if (err && err.message) {
+            msg = err.message;
         }
         showLoginError(msg);
     } finally {
@@ -261,7 +272,7 @@ async function handleLogin(e) {
 // AUTH: LOGOUT
 // ============================================
 async function handleLogout() {
-    try { await db.auth.signOut(); } catch (err) { console.error('Logout error:', err); }
+    try { await signOut(auth); } catch (err) { console.error('Logout error:', err); }
     currentUser = null;
     events = [];
     showLogin();
@@ -272,20 +283,29 @@ async function handleLogout() {
 // ============================================
 async function loadEvents() {
     try {
-        var result = await db
-            .from('events')
-            .select('*')
-            .order('event_date', { ascending: true });
+        var q = query(collection(db, 'events'), orderBy('event_date', 'asc'));
+        var snap = await getDocs(q);
+        var loaded = [];
+        snap.forEach(function(d) {
+            var data = d.data();
+            loaded.push({
+                id:                d.id,
+                user_id:           data.user_id || '',
+                event_name:        data.event_name || '',
+                event_date:        data.event_date || '',
+                event_cost:        data.event_cost != null ? Number(data.event_cost) : 0,
+                status:            data.status || 'pending',
+                event_description: data.event_description || null
+            });
+        });
 
-        if (result.error) throw result.error;
-
-        events = result.data || [];
+        events = loaded;
         renderDashboard();
         renderSchedule();
     } catch (err) {
         console.error('Load events error:', err);
         toast('Failed to load events: ' + (err.message || 'Unknown error'), 'error');
-        if (err.message && (err.message.indexOf('JWT') !== -1 || err.status === 401)) {
+        if (err && (err.code === 'permission-denied' || err.code === 'unauthenticated')) {
             handleLogout();
         }
     }
@@ -296,20 +316,20 @@ async function loadEvents() {
 // ============================================
 async function addEvent(name, isoDate, cost, description) {
     try {
-        var result = await db.from('events')
-            .insert([{
-                user_id:           currentUser.id,
-                event_name:        name,
-                event_date:        isoDate,
-                event_cost:        parseFloat(cost),
-                status:            'pending',
-                event_description: description && description.trim() !== '' ? description.trim() : null
-            }])
-            .select();
+        var uid = (auth.currentUser && auth.currentUser.uid) || (currentUser && currentUser.uid);
+        var payload = {
+            user_id:           uid,
+            event_name:        name,
+            event_date:        isoDate,
+            event_cost:        parseFloat(cost),
+            status:            'pending',
+            event_description: description && description.trim() !== '' ? description.trim() : null
+        };
 
-        if (result.error) throw result.error;
+        var ref = await addDoc(collection(db, 'events'), payload);
+        var created = Object.assign({ id: ref.id }, payload);
 
-        events.push(result.data[0]);
+        events.push(created);
         events.sort(function(a, b) { return a.event_date.localeCompare(b.event_date); });
         renderSchedule();
         renderDashboard();
@@ -325,24 +345,19 @@ async function addEvent(name, isoDate, cost, description) {
 // ============================================
 async function updateEvent(id, updates) {
     try {
-        var result = await db.from('events')
-            .update(updates)
-            .eq('id', id)
-            .select();
+        await updateDoc(doc(db, 'events', id), updates);
 
-        if (result.error) throw result.error;
-
-        if (result.data && result.data.length > 0) {
-            var idx = -1;
-            for (var i = 0; i < events.length; i++) {
-                if (events[i].id === id) { idx = i; break; }
-            }
-            if (idx !== -1) events[idx] = result.data[0];
-            events.sort(function(a, b) { return a.event_date.localeCompare(b.event_date); });
-            renderSchedule();
-            renderDashboard();
+        var idx = -1;
+        for (var i = 0; i < events.length; i++) {
+            if (events[i].id === id) { idx = i; break; }
         }
-        return result.data;
+        if (idx !== -1) {
+            events[idx] = Object.assign({}, events[idx], updates);
+        }
+        events.sort(function(a, b) { return a.event_date.localeCompare(b.event_date); });
+        renderSchedule();
+        renderDashboard();
+        return idx !== -1 ? [events[idx]] : [];
     } catch (err) {
         console.error('Update error:', err);
         toast('Update failed: ' + (err.message || 'Unknown error'), 'error');
@@ -355,8 +370,7 @@ async function updateEvent(id, updates) {
 // ============================================
 async function deleteEvent(id) {
     try {
-        var result = await db.from('events').delete().eq('id', id);
-        if (result.error) throw result.error;
+        await deleteDoc(doc(db, 'events', id));
 
         var newEvents = [];
         for (var i = 0; i < events.length; i++) {
@@ -431,7 +445,7 @@ function confirmAttended(id) {
             try {
                 await updateEvent(id, { status: 'attended' });
                 var updated = findEvent(id);
-                toast('"' + (updated ? updated.event_name : 'Event') + '" attended  added to total', 'success');
+                toast('"' + (updated ? updated.event_name : 'Event') + '" attended � added to total', 'success');
                 refreshDetailModal(id);
             } catch (err) { /* handled */ }
         }
@@ -452,7 +466,7 @@ function confirmCancelled(id) {
             try {
                 await updateEvent(id, { status: 'cancelled' });
                 var updated = findEvent(id);
-                toast('"' + (updated ? updated.event_name : 'Event') + '" cancelled  not counted', 'info');
+                toast('"' + (updated ? updated.event_name : 'Event') + '" cancelled � not counted', 'info');
                 refreshDetailModal(id);
             } catch (err) { /* handled */ }
         }
@@ -480,6 +494,11 @@ function confirmUndo(id) {
     });
 }
 
+window.confirmDelete    = confirmDelete;
+window.confirmAttended  = confirmAttended;
+window.confirmCancelled = confirmCancelled;
+window.confirmUndo     = confirmUndo;
+
 // ============================================
 // EVENT DETAIL MODAL
 // ============================================
@@ -489,6 +508,8 @@ function openDetailModal(id) {
     populateDetailModal(ev);
     qs('#event-detail-modal').classList.add('active');
 }
+
+window.openDetailModal = openDetailModal;
 
 function closeDetailModal() {
     qs('#event-detail-modal').classList.remove('active');
@@ -506,7 +527,6 @@ function refreshDetailModal(id) {
 }
 
 function populateDetailModal(ev) {
-    // Status badge
     var badgeEl    = qs('#detail-badge');
     var badgeClass = '';
     var badgeLabel = '';
@@ -527,14 +547,11 @@ function populateDetailModal(ev) {
     }
     badgeEl.innerHTML = '<span class="' + badgeClass + '"><i class="' + badgeIcon + '"></i> ' + badgeLabel + '</span>';
 
-    // Header color bar
     var header = qs('.detail-header');
     header.className = 'detail-header status-' + ev.status;
 
-    // Title
     qs('#detail-title').textContent = ev.event_name;
 
-    // Description
     var descEl = qs('#detail-description');
     if (ev.event_description && ev.event_description.trim() !== '') {
         descEl.textContent   = ev.event_description;
@@ -544,17 +561,14 @@ function populateDetailModal(ev) {
         descEl.style.display = 'none';
     }
 
-    // Date
     qs('#detail-date').textContent = formatDateDisplay(ev.event_date);
 
-    // Cost
     var costEl = qs('#detail-cost');
     costEl.textContent = '$' + parseFloat(ev.event_cost).toFixed(2);
     if      (ev.status === 'attended')  costEl.style.color = 'var(--green)';
     else if (ev.status === 'cancelled') costEl.style.color = 'var(--red)';
     else                                costEl.style.color = 'var(--amber)';
 
-    // Status
     var statusEl   = qs('#detail-status');
     var statusText = ev.status.charAt(0).toUpperCase() + ev.status.slice(1);
     statusEl.textContent = statusText;
@@ -591,7 +605,6 @@ function renderDashboard() {
     qs('#dash-pending').textContent   = pending.length;
     qs('#dash-saved').textContent     = '$' + totalSaved.toFixed(2);
 
-    // Upcoming
     var upcomingEl = qs('#upcoming-list');
     var todayISO   = formatDateToISO(new Date());
     var upcoming   = [];
@@ -620,7 +633,6 @@ function renderDashboard() {
         upcomingEl.innerHTML = html;
     }
 
-    // Summary
     var summaryEl  = qs('#summary-panel');
     var avgCost    = attended.length > 0 ? totalSpent / attended.length : 0;
     var attendRate = events.length   > 0 ? Math.round(attended.length / events.length * 100) : 0;
@@ -696,6 +708,7 @@ function renderEventRow(ev) {
     var day  = dd.getDate();
     var mon  = dd.toLocaleDateString('en-US', { month: 'short' });
     var cost = parseFloat(ev.event_cost).toFixed(2);
+    var safeId = encodeURIComponent(ev.id);
 
     var statusClass = 'ev-' + ev.status;
 
@@ -710,13 +723,13 @@ function renderEventRow(ev) {
 
     var actions = '';
     if (ev.status === 'pending') {
-        actions += '<button class="btn btn-success btn-sm" onclick="event.stopPropagation();confirmAttended(\'' + ev.id + '\')"><i class="fa-solid fa-circle-check"></i> Attended</button>';
-        actions += '<button class="btn btn-danger btn-sm" onclick="event.stopPropagation();confirmCancelled(\'' + ev.id + '\')"><i class="fa-solid fa-cloud-rain"></i> Rain-Out</button>';
+        actions += '<button class="btn btn-success btn-sm" onclick="event.stopPropagation();confirmAttended(decodeURIComponent(\'' + safeId + '\'))"><i class="fa-solid fa-circle-check"></i> Attended</button>';
+        actions += '<button class="btn btn-danger btn-sm" onclick="event.stopPropagation();confirmCancelled(decodeURIComponent(\'' + safeId + '\'))"><i class="fa-solid fa-cloud-rain"></i> Rain-Out</button>';
     } else {
-        actions += '<button class="btn btn-warning btn-sm" onclick="event.stopPropagation();confirmUndo(\'' + ev.id + '\')"><i class="fa-solid fa-rotate-left"></i> Undo</button>';
+        actions += '<button class="btn btn-warning btn-sm" onclick="event.stopPropagation();confirmUndo(decodeURIComponent(\'' + safeId + '\'))"><i class="fa-solid fa-rotate-left"></i> Undo</button>';
     }
-    actions += '<button class="btn btn-ghost btn-icon" onclick="event.stopPropagation();startEdit(\'' + ev.id + '\')" title="Edit"><i class="fa-solid fa-pen"></i></button>';
-    actions += '<button class="btn btn-ghost btn-icon" onclick="event.stopPropagation();confirmDelete(\'' + ev.id + '\')" title="Delete" style="color:var(--red)"><i class="fa-solid fa-trash-can"></i></button>';
+    actions += '<button class="btn btn-ghost btn-icon" onclick="event.stopPropagation();startEdit(decodeURIComponent(\'' + safeId + '\'))" title="Edit"><i class="fa-solid fa-pen"></i></button>';
+    actions += '<button class="btn btn-ghost btn-icon" onclick="event.stopPropagation();confirmDelete(decodeURIComponent(\'' + safeId + '\'))" title="Delete" style="color:var(--red)"><i class="fa-solid fa-trash-can"></i></button>';
 
     var descHtml = '';
     if (ev.event_description && ev.event_description.trim() !== '') {
@@ -724,7 +737,7 @@ function renderEventRow(ev) {
     }
 
     var html = '';
-    html += '<div class="schedule-event ' + statusClass + '" onclick="openDetailModal(\'' + ev.id + '\')">';
+    html += '<div class="schedule-event ' + statusClass + '" onclick="openDetailModal(decodeURIComponent(\'' + safeId + '\'))">';
     html += '  <div class="ev-date-cell">';
     html += '    <div class="ev-weekday">' + wk  + '</div>';
     html += '    <div class="ev-day">'     + day + '</div>';
@@ -818,6 +831,8 @@ function startEdit(id) {
     preview.classList.remove('error');
 }
 
+window.startEdit = startEdit;
+
 function cancelEdit() {
     qs('#edit-event-id').value = '';
     qs('#event-form').reset();
@@ -830,6 +845,8 @@ function cancelEdit() {
     qs('#date-preview').textContent           = '';
     qs('#description-char-count').textContent = '0 / 300';
 }
+
+window.cancelEdit = cancelEdit;
 
 // ============================================
 // ALL EVENT LISTENERS
@@ -870,7 +887,6 @@ function setupListeners() {
 
     qs('#event-form').addEventListener('submit', handleFormSubmit);
 
-    // Live date preview
     qs('#event-date-input').addEventListener('input', function() {
         var preview = qs('#date-preview');
         var val     = this.value.trim();
@@ -889,12 +905,10 @@ function setupListeners() {
         }
     });
 
-    // Description char counter
     qs('#event-description').addEventListener('input', function() {
         qs('#description-char-count').textContent = this.value.length + ' / 300';
     });
 
-    // Filter chips
     qsa('.filter-chip').forEach(function(chip) {
         chip.addEventListener('click', function() {
             currentFilter = this.dataset.filter;
@@ -904,7 +918,6 @@ function setupListeners() {
         });
     });
 
-    // Confirm modal  confirm
     qs('#modal-confirm-btn').addEventListener('click', function() {
         if (typeof confirmAction === 'function') {
             confirmAction();
@@ -912,23 +925,18 @@ function setupListeners() {
         closeConfirm();
     });
 
-    // Confirm modal  cancel
     qs('#modal-cancel-btn').addEventListener('click', closeConfirm);
 
-    // Confirm modal  overlay click
     qs('#confirm-modal').addEventListener('click', function(e) {
         if (e.target === this) closeConfirm();
     });
 
-    // Detail modal  close button
     qs('#detail-close-btn').addEventListener('click', closeDetailModal);
 
-    // Detail modal  overlay click
     qs('#event-detail-modal').addEventListener('click', function(e) {
         if (e.target === this) closeDetailModal();
     });
 
-    // Escape key
     document.addEventListener('keydown', function(e) {
         if (e.key === 'Escape') {
             if (qs('#confirm-modal').classList.contains('active')) {
@@ -946,12 +954,14 @@ function setupListeners() {
         }
     });
 
-    // Auth state listener
-    db.auth.onAuthStateChange(function(eventType, session) {
-        console.log('Auth event:', eventType);
-        if (eventType === 'SIGNED_OUT') {
+    onAuthStateChanged(auth, function(user) {
+        authInitialized = true;
+        if (user) {
+            currentUser = user;
+            showApp();
+        } else {
             currentUser = null;
-            events      = [];
+            events = [];
             showLogin();
         }
     });
@@ -960,7 +970,9 @@ function setupListeners() {
 // ============================================
 // BOOT
 // ============================================
-document.addEventListener('DOMContentLoaded', async function() {
-    await checkSession();
+document.addEventListener('DOMContentLoaded', function() {
     setupListeners();
+    if (!authInitialized && !auth.currentUser) {
+        showLogin();
+    }
 });
